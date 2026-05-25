@@ -348,5 +348,162 @@
       "postcss-scss": "patches/postcss-scss.patch",
       "playwright-core@1.58.2": "patches/playwright-core@1.58.2.patch"
     }
+  },
+  "pastoralist": {
+    "appendix": {
+      "webpack@5.98.0": {
+        "dependents": {
+          "nextjs-project": "webpack@5.98.0",
+          "next": "webpack@5.98.0",
+          "@next/react-refresh-utils": "webpack@^4 || ^5",
+          "@vercel/webpack-nft": "webpack@^5.0.0"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "browserslist@4.28.1": {
+        "dependents": {
+          "nextjs-project": "browserslist@4.28.1",
+          "next": "browserslist@4.28.1"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "caniuse-lite@1.0.30001746": {
+        "dependents": {
+          "nextjs-project": "caniuse-lite (unused override)",
+          "next": "caniuse-lite@^1.0.30001579"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "@types/node@20.17.6": {
+        "dependents": {
+          "nextjs-project": "@types/node@20.17.6",
+          "@next/bundle-analyzer-ui": "@types/node@^22",
+          "create-next-app": "@types/node@20.14.2",
+          "@vercel/turbopack-cli": "@types/node@^18.11.11",
+          "@vercel/turbopack-ecmascript-runtime": "@types/node@^18.11.11",
+          "@vercel/turbopack-node": "@types/node@^18.11.11",
+          "@vercel/devlow-bench": "@types/node@^20.3.0"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "@babel/core@7.26.10": {
+        "dependents": {
+          "nextjs-project": "@babel/core@7.26.10",
+          "next": "@babel/core@7.26.10"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "@babel/parser@7.27.0": {
+        "dependents": {
+          "nextjs-project": "@babel/parser@7.27.0"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "@babel/types@7.27.0": {
+        "dependents": {
+          "nextjs-project": "@babel/types (unused override)",
+          "fuzzponent": "@babel/types@7.18.0",
+          "next": "@babel/types@7.27.0"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "@babel/traverse@7.27.0": {
+        "dependents": {
+          "nextjs-project": "@babel/traverse (unused override)",
+          "next": "@babel/traverse@7.27.0"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "@types/react@19.2.10": {
+        "dependents": {
+          "nextjs-project": "@types/react@19.2.10",
+          "@next/bundle-analyzer-ui": "@types/react@^18",
+          "next": "@types/react@19.0.8"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "@types/react-dom@19.2.3": {
+        "dependents": {
+          "nextjs-project": "@types/react-dom@19.2.3",
+          "@next/bundle-analyzer-ui": "@types/react-dom@^18",
+          "next": "@types/react-dom@19.0.3"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "@types/retry@0.12.0": {
+        "dependents": {
+          "nextjs-project": "@types/retry (unused override)"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "jest-snapshot@30.0.0-alpha.6": {
+        "dependents": {
+          "nextjs-project": "jest-snapshot@30.0.0-alpha.6"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "react@npm:react@19.3.0-canary-d5736f09-20260507": {
+        "dependents": {
+          "nextjs-project": "react@19.0.0",
+          "@next/bundle-analyzer-ui": "react@19.2.0",
+          "next": "react@^18.2.0 || 19.0.0-rc-de68d2f4-20241204 || ^19.0.0",
+          "@next/third-parties": "react@^18.2.0 || 19.0.0-rc-de68d2f4-20241204 || ^19.0.0",
+          "execution-test": "react@18.2.0"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "react-dom@npm:react-dom@19.3.0-canary-d5736f09-20260507": {
+        "dependents": {
+          "nextjs-project": "react-dom@19.0.0",
+          "@next/bundle-analyzer-ui": "react-dom@19.2.0",
+          "next": "react-dom@^18.2.0 || 19.0.0-rc-de68d2f4-20241204 || ^19.0.0"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "react-is@npm:react-is@19.3.0-canary-d5736f09-20260507": {
+        "dependents": {
+          "nextjs-project": "react-is (unused override)"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      },
+      "scheduler@npm:scheduler@0.28.0-canary-d5736f09-20260507": {
+        "dependents": {
+          "nextjs-project": "scheduler (unused override)"
+        },
+        "ledger": {
+          "addedDate": "2026-05-23T23:37:14Z"
+        }
+      }
+    }
   }
 }
