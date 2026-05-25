@@ -47,9 +47,31 @@ import {
 } from '../../lib/framework/boundary-constants'
 import { scheduleOnNextTick } from '../../lib/scheduler'
 import { BailoutToCSRError } from '../../shared/lib/lazy-dynamic/bailout-to-csr'
+import {
+  createRuntimeBodyError,
+  createDynamicBodyError,
+  createRuntimeBodyErrorInNavigation,
+  createDynamicBodyErrorInNavigation,
+  createDynamicOrRuntimeBodyError,
+  createRuntimeMetadataError,
+  createDynamicMetadataError,
+  createRuntimeViewportError,
+  createDynamicViewportError,
+  createDynamicOrRuntimeViewportError,
+  createDynamicOrRuntimeMetadataError,
+  logBuildDebugHint,
+} from './blocking-route-messages'
 import { InvariantError } from '../../shared/lib/invariant-error'
-import { INSTANT_VALIDATION_BOUNDARY_NAME } from './instant-validation/boundary-constants'
-import type { ValidationBoundaryTracking } from './instant-validation/boundary-tracking'
+import {
+  INSTANT_VALIDATION_BOUNDARY_NAME,
+  INSTANT_SLOT_MARKER_PREFIX,
+  INSTANT_SLOT_MARKER_SUFFIX,
+} from './instant-validation/boundary-constants'
+import {
+  type ValidationBoundaryTracking,
+  allRequiredBoundariesRendered,
+} from './instant-validation/boundary-tracking'
+import type { InstantValidationSampleTracking } from './instant-validation/instant-samples'
 
 const hasPostpone = typeof React.unstable_postpone === 'function'
 
@@ -146,6 +168,7 @@ export function markCurrentScopeAsDynamic(
       case 'prerender-legacy':
       case 'prerender-ppr':
       case 'request':
+      case 'generate-static-params':
         break
       default:
         workUnitStore satisfies never
@@ -187,6 +210,8 @@ export function markCurrentScopeAsDynamic(
         if (process.env.NODE_ENV !== 'production') {
           workUnitStore.usedDynamic = true
         }
+        break
+      case 'generate-static-params':
         break
       default:
         workUnitStore satisfies never
@@ -243,6 +268,7 @@ export function trackDynamicDataInDynamicRender(workUnitStore: WorkUnitStore) {
     case 'prerender-ppr':
     case 'prerender-client':
     case 'validation-client':
+    case 'generate-static-params':
       break
     case 'request':
       if (process.env.NODE_ENV !== 'production') {
@@ -563,6 +589,7 @@ export function createHangingInputAbortSignal(
     case 'cache':
     case 'private-cache':
     case 'unstable-cache':
+    case 'generate-static-params':
       return undefined
     default:
       workUnitStore satisfies never
@@ -618,6 +645,11 @@ export function useDynamicRouteParams(expression: string) {
         }
         break
       }
+      case 'validation-client': {
+        // Don't check fallbackRouteParams here. We handle params that weren't
+        // provided in the samples using a proxy that throws when accessed.
+        break
+      }
       case 'prerender-runtime':
         throw new InvariantError(
           `\`${expression}\` was called during a runtime prerender. Next.js should be preventing ${expression} from being included in server components statically, but did not in this case.`
@@ -627,9 +659,10 @@ export function useDynamicRouteParams(expression: string) {
         throw new InvariantError(
           `\`${expression}\` was called inside a cache scope. Next.js should be preventing ${expression} from being included in server components statically, but did not in this case.`
         )
-      case 'validation-client':
-        // TODO(instant-validation): in build, this depends on samples
-        break
+      case 'generate-static-params':
+        throw new InvariantError(
+          `\`${expression}\` was called in \`generateStaticParams\`. Next.js should be preventing ${expression} from being included in server component files statically, but did not in this case.`
+        )
       case 'prerender-legacy':
       case 'request':
       case 'unstable-cache':
@@ -655,7 +688,8 @@ export function useDynamicSearchParams(expression: string) {
 
   switch (workUnitStore.type) {
     case 'validation-client':
-      // TODO(instant-validation): in build, this depends on samples
+      // During instant validation we try to behave as close to client as possible,
+      // so this shouldn't hang during SSR.
       return
     case 'prerender-client': {
       React.use(
@@ -684,6 +718,10 @@ export function useDynamicSearchParams(expression: string) {
     case 'private-cache':
       throw new InvariantError(
         `\`${expression}\` was called inside a cache scope. Next.js should be preventing ${expression} from being included in server components statically, but did not in this case.`
+      )
+    case 'generate-static-params':
+      throw new InvariantError(
+        `\`${expression}\` was called in \`generateStaticParams\`. Next.js should be preventing ${expression} from being included in server component files statically, but did not in this case.`
       )
     case 'request':
       return
@@ -722,9 +760,73 @@ const hasViewportRegex = new RegExp(
 )
 const hasOutletRegex = new RegExp(`\\n\\s+at ${OUTLET_BOUNDARY_NAME}[\\n\\s]`)
 
-const hasPrefetchValidationBoundaryRegex = new RegExp(
+const hasInstantValidationBoundaryRegex = new RegExp(
   `\\n\\s+at ${INSTANT_VALIDATION_BOUNDARY_NAME}[\\n\\s]`
 )
+const slotMarkerRegex = new RegExp(
+  `\\n\\s+at ${INSTANT_SLOT_MARKER_PREFIX}(\\d+)${INSTANT_SLOT_MARKER_SUFFIX}[\\n\\s]`
+)
+
+/** Look up the config factory for the slot this error belongs to.
+ * Checks the component stack for a slot marker (__next_instant_slot_N__)
+ * and returns the config at that index. Falls back to index 0 (root
+ * config) when no slot marker is found or the slot has no config. */
+function resolveInstantStack(
+  componentStack: string,
+  dynamicValidation: InstantValidationState
+): (() => Error) | null {
+  const { slotStacks } = dynamicValidation
+  if (slotStacks.length > 1) {
+    const match = slotMarkerRegex.exec(componentStack)
+    if (match) {
+      // Slot markers are 0-indexed in the component name but
+      // slotStacks is 1-indexed (index 0 is the root config).
+      const slotIndex = parseInt(match[1], 10) + 1
+      const slotStack = slotStacks[slotIndex]
+      if (slotStack != null) {
+        return slotStack
+      }
+    }
+  }
+  // Fall back to root config (index 0)
+  return slotStacks[0] ?? null
+}
+
+/**
+ * Inspects the component stack of an outlet boundary to discover whether the
+ * user placed a Suspense boundary above the document body, and records the
+ * opt-in on `dynamicValidation.hasSuspenseAboveBody` if so.
+ *
+ * The outlet itself isn't a meaningful source of dynamic — it only resolves
+ * when metadata/viewport are dynamic, which we track via their own boundaries.
+ * However, the outlet renders alongside the page content, so its stack passes
+ * through the user's layout chain (typically reaching into `<body>` via the
+ * root layout). That makes the outlet stack our best opportunity to spot a
+ * Suspense boundary above the body, even when no real body content is dynamic.
+ * Without this, a route whose only dynamic source is `generateViewport()` would
+ * miss the Suspense-above-body opt-in, because the viewport's stack lives in
+ * the head and never sees the user's root layout.
+ *
+ * We deliberately only set `hasSuspenseAboveBody`, not `hasAllowedDynamic`. The
+ * latter tracks whether the body has dynamic content that's been wrapped in
+ * Suspense (i.e., the page is partially dynamic). The outlet rendering tells us
+ * about the structural opt-in for an empty shell, not about the body being
+ * partially dynamic. The distinction matters because dynamic metadata is only
+ * acceptable when the page is partially dynamic (via real body holes), and we
+ * don't want this outlet-based detection to mask that case.
+ */
+function trackOutletSuspenseAboveBody(
+  componentStack: string,
+  dynamicValidation: DynamicValidationState
+): void {
+  if (
+    hasSuspenseBeforeRootLayoutWithoutBodyOrImplicitBodyRegex.test(
+      componentStack
+    )
+  ) {
+    dynamicValidation.hasSuspenseAboveBody = true
+  }
+}
 
 export function trackAllowedDynamicAccess(
   workStore: WorkStore,
@@ -733,7 +835,7 @@ export function trackAllowedDynamicAccess(
   clientDynamic: DynamicTrackingState
 ) {
   if (hasOutletRegex.test(componentStack)) {
-    // We don't need to track that this is dynamic. It is only so when something else is also dynamic.
+    trackOutletSuspenseAboveBody(componentStack, dynamicValidation)
     return
   } else if (hasMetadataRegex.test(componentStack)) {
     dynamicValidation.hasDynamicMetadata = true
@@ -758,18 +860,16 @@ export function trackAllowedDynamicAccess(
     dynamicValidation.hasAllowedDynamic = true
     return
   } else if (clientDynamic.syncDynamicErrorWithStack) {
-    // This task was the task that called the sync error.
     dynamicValidation.dynamicErrors.push(
       clientDynamic.syncDynamicErrorWithStack
     )
     return
   } else {
-    const message =
-      `Route "${workStore.route}": Uncached data was accessed outside of ` +
-      '<Suspense>. This delays the entire page from rendering, resulting in a ' +
-      'slow user experience. Learn more: ' +
-      'https://nextjs.org/docs/messages/blocking-route'
-    const error = addErrorContext(new Error(message), componentStack, null)
+    const error = addErrorContext(
+      createDynamicOrRuntimeBodyError(workStore.route),
+      componentStack,
+      null
+    )
     dynamicValidation.dynamicErrors.push(error)
     return
   }
@@ -792,11 +892,13 @@ export type InstantValidationState = {
   dynamicErrors: Array<Error>
   validationPreventingErrors: Array<Error>
   thrownErrorsOutsideBoundary: Array<unknown>
-  createInstantStack: (() => Error) | null
+  /** Per-slot config factories. Index 0 is the root config (fallback).
+   * Indices 1+ correspond to slot marker components in the tree. */
+  slotStacks: Array<(() => Error) | null>
 }
 
 export function createInstantValidationState(
-  createInstantStack: (() => Error) | null
+  slotStacks: Array<(() => Error) | null>
 ): InstantValidationState {
   return {
     hasDynamicMetadata: false,
@@ -807,7 +909,7 @@ export function createInstantValidationState(
     dynamicErrors: [],
     validationPreventingErrors: [],
     thrownErrorsOutsideBoundary: [],
-    createInstantStack,
+    slotStacks,
   }
 }
 
@@ -823,37 +925,39 @@ export function trackDynamicHoleInNavigation(
     // We don't need to track that this is dynamic. It is only so when something else is also dynamic.
     return
   }
+  // Resolve the config stack for this specific error. If the error
+  // is inside a slot marker, use that slot's config. Otherwise fall
+  // back to the default.
+  const effectiveCreateInstantStack = resolveInstantStack(
+    componentStack,
+    dynamicValidation
+  )
+
   if (hasMetadataRegex.test(componentStack)) {
-    const usageDescription =
-      kind === DynamicHoleKind.Runtime
-        ? `Runtime data such as \`cookies()\`, \`headers()\`, \`params\`, or \`searchParams\` was accessed inside \`generateMetadata\` or you have file-based metadata such as icons that depend on dynamic params segments.`
-        : `Uncached data or \`connection()\` was accessed inside \`generateMetadata\`.`
-    const message = `Route "${workStore.route}": ${usageDescription} Except for this instance, the page would have been entirely prerenderable which may have been the intended behavior. See more info here: https://nextjs.org/docs/messages/next-prerender-dynamic-metadata`
     const error = addErrorContext(
-      new Error(message),
+      kind === DynamicHoleKind.Runtime
+        ? createRuntimeMetadataError(workStore.route)
+        : createDynamicMetadataError(workStore.route),
       componentStack,
-      dynamicValidation.createInstantStack
+      effectiveCreateInstantStack
     )
     dynamicValidation.dynamicMetadata = error
     return
   }
   if (hasViewportRegex.test(componentStack)) {
-    const usageDescription =
-      kind === DynamicHoleKind.Runtime
-        ? `Runtime data such as \`cookies()\`, \`headers()\`, \`params\`, or \`searchParams\` was accessed inside \`generateViewport\`.`
-        : `Uncached data or \`connection()\` was accessed inside \`generateViewport\`.`
-    const message = `Route "${workStore.route}": ${usageDescription} This delays the entire page from rendering, resulting in a slow user experience. Learn more: https://nextjs.org/docs/messages/next-prerender-dynamic-viewport`
     const error = addErrorContext(
-      new Error(message),
+      kind === DynamicHoleKind.Runtime
+        ? createRuntimeViewportError(workStore.route)
+        : createDynamicViewportError(workStore.route),
       componentStack,
-      dynamicValidation.createInstantStack
+      effectiveCreateInstantStack
     )
     dynamicValidation.dynamicErrors.push(error)
     return
   }
 
   const boundaryLocation =
-    hasPrefetchValidationBoundaryRegex.exec(componentStack)
+    hasInstantValidationBoundaryRegex.exec(componentStack)
   if (!boundaryLocation) {
     // We don't see the validation boundary in the component stack,
     // so this hole must be coming from a shared parent.
@@ -863,7 +967,7 @@ export function trackDynamicHoleInNavigation(
     // If we managed to render all the validation boundaries, that means
     // that the client holes aren't blocking validation and we can disregard them.
     // Note that we don't even care whether they have suspense or not.
-    if (boundaryState.expectedIds.size === boundaryState.renderedIds.size) {
+    if (allRequiredBoundariesRendered(boundaryState)) {
       dynamicValidation.hasAllowedClientDynamicAboveBoundary = true
       dynamicValidation.hasAllowedDynamic = true // Holes outside the boundary contribute to allowing dynamic metadata
       return
@@ -876,7 +980,7 @@ export function trackDynamicHoleInNavigation(
       const error = addErrorContext(
         new Error(message),
         componentStack,
-        dynamicValidation.createInstantStack
+        effectiveCreateInstantStack
       )
       dynamicValidation.validationPreventingErrors.push(error)
       return
@@ -914,43 +1018,75 @@ export function trackDynamicHoleInNavigation(
   }
 
   if (clientDynamic.syncDynamicErrorWithStack) {
-    // This task was the task that called the sync error.
     const syncError = clientDynamic.syncDynamicErrorWithStack
-    if (
-      dynamicValidation.createInstantStack !== null &&
-      syncError.cause === undefined
-    ) {
-      syncError.cause = dynamicValidation.createInstantStack()
+    if (effectiveCreateInstantStack !== null && syncError.cause === undefined) {
+      syncError.cause = effectiveCreateInstantStack()
     }
     dynamicValidation.dynamicErrors.push(syncError)
     return
   }
 
-  const usageDescription =
-    kind === DynamicHoleKind.Runtime
-      ? `Runtime data such as \`cookies()\`, \`headers()\`, \`params\`, or \`searchParams\` was accessed outside of \`<Suspense>\`.`
-      : `Uncached data or \`connection()\` was accessed outside of \`<Suspense>\`.`
-  const message = `Route "${workStore.route}": ${usageDescription} This delays the entire page from rendering, resulting in a slow user experience. Learn more: https://nextjs.org/docs/messages/blocking-route`
   const error = addErrorContext(
-    new Error(message),
+    kind === DynamicHoleKind.Runtime
+      ? createRuntimeBodyErrorInNavigation(workStore.route)
+      : createDynamicBodyErrorInNavigation(workStore.route),
     componentStack,
-    dynamicValidation.createInstantStack
+    effectiveCreateInstantStack
   )
   dynamicValidation.dynamicErrors.push(error)
   return
 }
 
 export function trackThrownErrorInNavigation(
+  workStore: WorkStore,
   dynamicValidation: InstantValidationState,
-  error: unknown,
+  thrownValue: unknown,
   componentStack: string
 ) {
-  // If we see a validation boundary on the component stack,
-  // this error couldn't have blocked a validation boundary from rendering.
-  if (hasPrefetchValidationBoundaryRegex.test(componentStack)) {
-    return
+  const boundaryLocation =
+    hasInstantValidationBoundaryRegex.exec(componentStack)
+  if (!boundaryLocation) {
+    // There's no validation boundary on the component stack.
+    // This error may have blocked a boundary from rendering.
+
+    // Wrap the error to provide component context.
+    // This helps for errors from node_modules which would otherwise
+    // have no useful stack information due to ignore-listing,
+    // e.g. next/dynamic with `ssr: false`.
+    const error = addErrorContext(
+      new Error(
+        'An error occurred while attempting to validate instant UI. This error may be preventing the validation from completing.',
+        { cause: thrownValue }
+      ),
+      componentStack,
+      null
+    )
+    dynamicValidation.thrownErrorsOutsideBoundary.push(error)
+  } else {
+    // There's validation boundary on the component stack,
+    // so we know this error didn't block a validation boundary from rendering.
+    // However, this error might be hiding be hiding dynamic content that would
+    // cause validation to fail.
+    const suspenseLocation = hasSuspenseRegex.exec(componentStack)
+    if (suspenseLocation) {
+      if (suspenseLocation.index < boundaryLocation.index) {
+        // There's a Suspense below the validation boundary but above this error's location.
+        // This subtree can't fail instant validation because any potential
+        // dynamic holes would be guarded by the Suspense anyway,
+        // so we can allow this.
+        return
+      } else {
+        // invalid - fallthrough
+      }
+    }
+    const message = `Route "${workStore.route}": Could not validate \`unstable_instant\` because an error prevented the target segment from rendering.`
+    const error = addErrorContext(
+      new Error(message, { cause: thrownValue }),
+      componentStack,
+      null // TODO(instant-validation-build): conflicting use of cause
+    )
+    dynamicValidation.validationPreventingErrors.push(error)
   }
-  dynamicValidation.thrownErrorsOutsideBoundary.push(error)
 }
 
 export function trackDynamicHoleInRuntimeShell(
@@ -960,19 +1096,22 @@ export function trackDynamicHoleInRuntimeShell(
   clientDynamic: DynamicTrackingState
 ) {
   if (hasOutletRegex.test(componentStack)) {
-    // We don't need to track that this is dynamic. It is only so when something else is also dynamic.
+    trackOutletSuspenseAboveBody(componentStack, dynamicValidation)
     return
   } else if (hasMetadataRegex.test(componentStack)) {
-    const message = `Route "${workStore.route}": Uncached data or \`connection()\` was accessed inside \`generateMetadata\`. Except for this instance, the page would have been entirely prerenderable which may have been the intended behavior. See more info here: https://nextjs.org/docs/messages/next-prerender-dynamic-metadata`
-    const error = addErrorContext(new Error(message), componentStack, null)
+    const error = addErrorContext(
+      createDynamicMetadataError(workStore.route),
+      componentStack,
+      null
+    )
     dynamicValidation.dynamicMetadata = error
     return
   } else if (hasViewportRegex.test(componentStack)) {
-    // TODO(instant-validation): If the page only has holes caused by runtime data,
-    // we won't find out if there's a suspense-above-body and error for dynamic viewport
-    // even if there is in fact a suspense-above-body
-    const message = `Route "${workStore.route}": Uncached data or \`connection()\` was accessed inside \`generateViewport\`. This delays the entire page from rendering, resulting in a slow user experience. Learn more: https://nextjs.org/docs/messages/next-prerender-dynamic-viewport`
-    const error = addErrorContext(new Error(message), componentStack, null)
+    const error = addErrorContext(
+      createDynamicViewportError(workStore.route),
+      componentStack,
+      null
+    )
     dynamicValidation.dynamicErrors.push(error)
     return
   } else if (
@@ -992,15 +1131,17 @@ export function trackDynamicHoleInRuntimeShell(
     dynamicValidation.hasAllowedDynamic = true
     return
   } else if (clientDynamic.syncDynamicErrorWithStack) {
-    // This task was the task that called the sync error.
     dynamicValidation.dynamicErrors.push(
       clientDynamic.syncDynamicErrorWithStack
     )
     return
   }
 
-  const message = `Route "${workStore.route}": Uncached data or \`connection()\` was accessed outside of \`<Suspense>\`. This delays the entire page from rendering, resulting in a slow user experience. Learn more: https://nextjs.org/docs/messages/blocking-route`
-  const error = addErrorContext(new Error(message), componentStack, null)
+  const error = addErrorContext(
+    createDynamicBodyError(workStore.route),
+    componentStack,
+    null
+  )
   dynamicValidation.dynamicErrors.push(error)
   return
 }
@@ -1012,16 +1153,22 @@ export function trackDynamicHoleInStaticShell(
   clientDynamic: DynamicTrackingState
 ) {
   if (hasOutletRegex.test(componentStack)) {
-    // We don't need to track that this is dynamic. It is only so when something else is also dynamic.
+    trackOutletSuspenseAboveBody(componentStack, dynamicValidation)
     return
   } else if (hasMetadataRegex.test(componentStack)) {
-    const message = `Route "${workStore.route}": Runtime data such as \`cookies()\`, \`headers()\`, \`params\`, or \`searchParams\` was accessed inside \`generateMetadata\` or you have file-based metadata such as icons that depend on dynamic params segments. Except for this instance, the page would have been entirely prerenderable which may have been the intended behavior. See more info here: https://nextjs.org/docs/messages/next-prerender-dynamic-metadata`
-    const error = addErrorContext(new Error(message), componentStack, null)
+    const error = addErrorContext(
+      createRuntimeMetadataError(workStore.route),
+      componentStack,
+      null
+    )
     dynamicValidation.dynamicMetadata = error
     return
   } else if (hasViewportRegex.test(componentStack)) {
-    const message = `Route "${workStore.route}": Runtime data such as \`cookies()\`, \`headers()\`, \`params\`, or \`searchParams\` was accessed inside \`generateViewport\`. This delays the entire page from rendering, resulting in a slow user experience. Learn more: https://nextjs.org/docs/messages/next-prerender-dynamic-viewport`
-    const error = addErrorContext(new Error(message), componentStack, null)
+    const error = addErrorContext(
+      createRuntimeViewportError(workStore.route),
+      componentStack,
+      null
+    )
     dynamicValidation.dynamicErrors.push(error)
     return
   } else if (
@@ -1041,14 +1188,16 @@ export function trackDynamicHoleInStaticShell(
     dynamicValidation.hasAllowedDynamic = true
     return
   } else if (clientDynamic.syncDynamicErrorWithStack) {
-    // This task was the task that called the sync error.
     dynamicValidation.dynamicErrors.push(
       clientDynamic.syncDynamicErrorWithStack
     )
     return
   } else {
-    const message = `Route "${workStore.route}": Runtime data such as \`cookies()\`, \`headers()\`, \`params\`, or \`searchParams\` was accessed outside of \`<Suspense>\`. This delays the entire page from rendering, resulting in a slow user experience. Learn more: https://nextjs.org/docs/messages/blocking-route`
-    const error = addErrorContext(new Error(message), componentStack, null)
+    const error = addErrorContext(
+      createRuntimeBodyError(workStore.route),
+      componentStack,
+      null
+    )
     dynamicValidation.dynamicErrors.push(error)
     return
   }
@@ -1092,23 +1241,15 @@ export function logDisallowedDynamicError(
   error: Error
 ): void {
   console.error(error)
-
-  if (process.env.NODE_ENV !== 'development') {
-    console.error(`To get a more detailed stack trace and pinpoint the issue, try one of the following:
-  - Start the app in development mode by running \`next dev\`, then open "${workStore.route}" in your browser to investigate the error.
-  - Rerun the production build with \`next build --debug-prerender\` to generate better stack traces.`)
-  } else if (!process.env.__NEXT_DEV_SERVER) {
-    console.error(
-      `To debug the issue, start the app in development mode by running \`next dev\`, then open "${workStore.route}" in your browser to investigate the error.`
-    )
-  }
+  logBuildDebugHint(workStore.route)
 }
 
 export function throwIfDisallowedDynamic(
   workStore: WorkStore,
   prelude: PreludeState,
   dynamicValidation: DynamicValidationState,
-  serverDynamic: DynamicTrackingState
+  serverDynamic: DynamicTrackingState,
+  allowEmptyStaticShell: boolean
 ): void {
   if (serverDynamic.syncDynamicErrorWithStack) {
     logDisallowedDynamicError(
@@ -1118,14 +1259,31 @@ export function throwIfDisallowedDynamic(
     throw new StaticGenBailoutError()
   }
 
-  if (prelude !== PreludeState.Full) {
-    if (dynamicValidation.hasSuspenseAboveBody) {
-      // This route has opted into allowing fully dynamic rendering
-      // by including a Suspense boundary above the body. In this case
-      // a lack of a shell is not considered disallowed so we simply return
-      return
-    }
+  // The dynamic metadata error is a mistake-detection signal. It fires when the
+  // rest of the shell is otherwise fully static apart from metadata, suggesting
+  // the dynamic data access in `generateMetadata` was probably unintentional.
+  // That condition is independent of whether the user or build phase accepted
+  // an empty shell, so we surface it before any opt-in bypass.
+  if (
+    prelude === PreludeState.Full &&
+    dynamicValidation.hasAllowedDynamic === false &&
+    dynamicValidation.hasDynamicMetadata
+  ) {
+    console.error(createDynamicOrRuntimeMetadataError(workStore.route).message)
+    throw new StaticGenBailoutError()
+  }
 
+  // Either flag expresses "this shell is allowed to be empty/blocking":
+  //   - `allowEmptyStaticShell` covers `unstable_instant = false` (user opt-in)
+  //     and the build-phase fallback-shell case.
+  //   - `hasSuspenseAboveBody` is the structural opt-in inside the user's root
+  //     layout.
+  // Treat them as synonyms for the purpose of bypassing shell-failure errors.
+  if (allowEmptyStaticShell || dynamicValidation.hasSuspenseAboveBody) {
+    return
+  }
+
+  if (prelude !== PreludeState.Full) {
     // We didn't have any sync bailouts but there may be user code which
     // blocked the root. We would have captured these during the prerender
     // and can log them here and then terminate the build/validating render
@@ -1144,7 +1302,7 @@ export function throwIfDisallowedDynamic(
     // to indicate your are ok with fully dynamic rendering.
     if (dynamicValidation.hasDynamicViewport) {
       console.error(
-        `Route "${workStore.route}" has a \`generateViewport\` that depends on Request data (\`cookies()\`, etc...) or uncached external data (\`fetch(...)\`, etc...) without explicitly allowing fully dynamic rendering. See more info here: https://nextjs.org/docs/messages/next-prerender-dynamic-viewport`
+        createDynamicOrRuntimeViewportError(workStore.route).message
       )
       throw new StaticGenBailoutError()
     }
@@ -1158,16 +1316,6 @@ export function throwIfDisallowedDynamic(
       )
       throw new StaticGenBailoutError()
     }
-  } else {
-    if (
-      dynamicValidation.hasAllowedDynamic === false &&
-      dynamicValidation.hasDynamicMetadata
-    ) {
-      console.error(
-        `Route "${workStore.route}" has a \`generateMetadata\` that depends on Request data (\`cookies()\`, etc...) or uncached external data (\`fetch(...)\`, etc...) when the rest of the route does not. See more info here: https://nextjs.org/docs/messages/next-prerender-dynamic-metadata`
-      )
-      throw new StaticGenBailoutError()
-    }
   }
 }
 
@@ -1175,12 +1323,29 @@ export function getStaticShellDisallowedDynamicReasons(
   workStore: WorkStore,
   prelude: PreludeState,
   dynamicValidation: DynamicValidationState,
-  configAllowsBlocking: boolean
+  allowEmptyStaticShell: boolean
 ): Array<Error> {
-  if (configAllowsBlocking || dynamicValidation.hasSuspenseAboveBody) {
-    // This route has opted into allowing fully dynamic rendering
-    // by including a Suspense boundary above the body. In this case
-    // a lack of a shell is not considered disallowed so we simply return
+  // The dynamic metadata error is a mistake-detection signal. It fires when the
+  // rest of the shell is otherwise fully static apart from metadata, suggesting
+  // the dynamic data access in `generateMetadata` was probably unintentional.
+  // That condition is independent of whether the user or build phase accepted
+  // an empty shell, so we surface it before any opt-in bypass.
+  if (
+    prelude === PreludeState.Full &&
+    dynamicValidation.hasAllowedDynamic === false &&
+    dynamicValidation.dynamicErrors.length === 0 &&
+    dynamicValidation.dynamicMetadata
+  ) {
+    return [dynamicValidation.dynamicMetadata]
+  }
+
+  // Either flag expresses "this shell is allowed to be empty/blocking":
+  //   - `allowEmptyStaticShell` covers `unstable_instant = false` (user opt-in)
+  //     and the build-phase fallback-shell case.
+  //   - `hasSuspenseAboveBody` is the structural opt-in inside the user's root
+  //     layout.
+  // Treat them as synonyms for the purpose of bypassing shell-failure errors.
+  if (allowEmptyStaticShell || dynamicValidation.hasSuspenseAboveBody) {
     return []
   }
 
@@ -1203,56 +1368,50 @@ export function getStaticShellDisallowedDynamicReasons(
         ),
       ]
     }
-  } else {
-    // We have a prelude but we might still have dynamic metadata without any other dynamic access
-    if (
-      dynamicValidation.hasAllowedDynamic === false &&
-      dynamicValidation.dynamicErrors.length === 0 &&
-      dynamicValidation.dynamicMetadata
-    ) {
-      return [dynamicValidation.dynamicMetadata]
-    }
   }
   // We had a non-empty prelude and there are no dynamic holes
   return []
 }
 
+/**
+ * `errors` are validation failures that should be surfaced immediately.
+ * `deferredFallback` carries a missing-boundary explanation that the caller
+ * should hold back until *every* validation depth has been tried — a missing
+ * boundary often just means a parent layout intentionally omitted a slot, and
+ * a different depth's validation may surface a more meaningful error.
+ */
+export type NavigationValidationResult =
+  // instances that block instant navigation
+  | Array<Error>
+  // validation was blocked with zero or more reasons
+  | Error
+  | AggregateError
+
 export function getNavigationDisallowedDynamicReasons(
   workStore: WorkStore,
   prelude: PreludeState,
   dynamicValidation: InstantValidationState,
-  boundaryState: ValidationBoundaryTracking
-): Array<Error> {
-  const { validationPreventingErrors } = dynamicValidation
-  if (validationPreventingErrors.length > 0) {
-    return validationPreventingErrors
+  validationSampleTracking: InstantValidationSampleTracking | null,
+  boundaryState: ValidationBoundaryTracking,
+  devRenderDidError: boolean
+): NavigationValidationResult {
+  // If we have errors related to missing samples, those should take precedence over everything else.
+  if (validationSampleTracking) {
+    const { missingSampleErrors } = validationSampleTracking
+    if (missingSampleErrors.length > 0) {
+      return missingSampleErrors
+    }
   }
 
-  if (boundaryState.renderedIds.size < boundaryState.expectedIds.size) {
-    const { thrownErrorsOutsideBoundary, createInstantStack } =
-      dynamicValidation
-    if (thrownErrorsOutsideBoundary.length === 0) {
-      const message = `Route "${workStore.route}": Could not validate \`unstable_instant\` because the target segment was prevented from rendering for an unknown reason.`
-      const error =
-        createInstantStack !== null ? createInstantStack() : new Error()
-      error.name = 'Error'
-      error.message = message
-      return [error]
-    } else if (thrownErrorsOutsideBoundary.length === 1) {
-      const message = `Route "${workStore.route}": Could not validate \`unstable_instant\` because the target segment was prevented from rendering, likely due to the following error.`
-      const error =
-        createInstantStack !== null ? createInstantStack() : new Error()
-      error.name = 'Error'
-      error.message = message
-      return [error, thrownErrorsOutsideBoundary[0] as Error]
-    } else {
-      const message = `Route "${workStore.route}": Could not validate \`unstable_instant\` because the target segment was prevented from rendering, likely due to one of the following errors.`
-      const error =
-        createInstantStack !== null ? createInstantStack() : new Error()
-      error.name = 'Error'
-      error.message = message
-      return [error, ...(thrownErrorsOutsideBoundary as Error[])]
+  const { validationPreventingErrors } = dynamicValidation
+  if (validationPreventingErrors.length > 0) {
+    if (process.env.__NEXT_DEV_SERVER && devRenderDidError) {
+      // The dev render already surfaced server errors to the user.
+      // The same errors likely caused validation to be inconclusive,
+      // so reporting them again as validation failures would be noisy.
+      return []
     }
+    return validationPreventingErrors
   }
 
   // NOTE: We don't care about Suspense above body here,
@@ -1263,18 +1422,17 @@ export function getNavigationDisallowedDynamicReasons(
       return dynamicErrors
     }
 
-    if (prelude === PreludeState.Empty) {
-      // If a client component suspended prevented us from rendering a shell
-      // but didn't block validation, we don't require a prelude.
-      if (dynamicValidation.hasAllowedClientDynamicAboveBoundary) {
-        return []
-      }
-      // If we ever get this far then we messed up the tracking of invalid dynamic.
-      return [
-        new InvariantError(
-          `Route "${workStore.route}" failed to render during instant validation and Next.js was unable to determine a reason.`
-        ),
-      ]
+    if (
+      prelude === PreludeState.Empty &&
+      !dynamicValidation.hasAllowedClientDynamicAboveBoundary &&
+      allRequiredBoundariesRendered(boundaryState)
+    ) {
+      // If we ever get this far then we messed up the tracking of invalid
+      // dynamic. (When boundaries are missing the deferred fallback below
+      // will surface a more useful error.)
+      return new InvariantError(
+        `Route "${workStore.route}" failed to render during instant validation and Next.js was unable to determine a reason.`
+      )
     }
   } else {
     const dynamicErrors = dynamicValidation.dynamicErrors
@@ -1289,6 +1447,74 @@ export function getNavigationDisallowedDynamicReasons(
       return [dynamicValidation.dynamicMetadata]
     }
   }
+
+  // Missing boundaries on their own aren't a strong signal — a parent
+  // layout may legitimately omit a slot. Defer this so the caller can
+  // try shallower validation depths first; if every depth comes up
+  // empty we still want to surface this so the user is made aware that
+  // validation didn't complete. When we add a markers API, the
+  // marker-based variant of this check can become strict again.
+  if (!allRequiredBoundariesRendered(boundaryState)) {
+    const { thrownErrorsOutsideBoundary } = dynamicValidation
+    const rootInstantStack = dynamicValidation.slotStacks[0]
+    if (thrownErrorsOutsideBoundary.length === 0) {
+      const missingFiles: string[] = []
+      for (const [id, filePaths] of boundaryState.requiredIds) {
+        if (!boundaryState.renderedIds.has(id)) {
+          for (const filePath of filePaths) {
+            let normalized = filePath
+              .replace(/^\[project\][\\/]?/, '')
+              .replace(process.cwd() + '/', '')
+              .replace(process.cwd() + '\\', '')
+            missingFiles.push(normalized)
+          }
+        }
+      }
+      missingFiles.sort()
+      let message = `Could not validate instant UI because an expected segment was not rendered.`
+      if (missingFiles.length > 0) {
+        const label =
+          missingFiles.length === 1
+            ? 'Unrendered segment'
+            : 'Unrendered segments'
+        message +=
+          `\n\n${label}:\n${missingFiles.map((p) => `  ${p}`).join('\n')}` +
+          `\n\nRoute: ${workStore.route}` +
+          `\n\nThis can happen when you conditionally render a parallel route, for instance a login page when a user is logged out.` +
+          `\nThis can happen when a client component opts out of rendering during SSR.` +
+          `\n\nYou can mark this layout as not requiring instant UI with \`export const unstable_instant = false\` if you want to silence this warning.` +
+          `\n\nLearn more: https://nextjs.org/docs/messages/unrendered-instant-segment`
+      } else {
+        message += `\n\nRoute: ${workStore.route}`
+      }
+      const error = new Error(message)
+      return error
+    } else if (process.env.__NEXT_DEV_SERVER && devRenderDidError) {
+      // Errors outside the boundary likely blocked it from rendering,
+      // but they're already being reported to the user via the dev
+      // render. Suppress the validation failure to avoid noise.
+      return []
+    } else if (thrownErrorsOutsideBoundary.length === 1) {
+      const message = `Route "${workStore.route}": Could not validate \`unstable_instant\` because the target segment was prevented from rendering, likely due to the following error.`
+      const error = rootInstantStack !== null ? rootInstantStack() : new Error()
+      error.name = 'Error'
+      error.message = message
+      return new AggregateError([
+        error,
+        thrownErrorsOutsideBoundary[0] as Error,
+      ])
+    } else {
+      const message = `Route "${workStore.route}": Could not validate \`unstable_instant\` because the target segment was prevented from rendering, likely due to one of the following errors.`
+      const error = rootInstantStack !== null ? rootInstantStack() : new Error()
+      error.name = 'Error'
+      error.message = message
+      return new AggregateError([
+        error,
+        ...(thrownErrorsOutsideBoundary as Error[]),
+      ])
+    }
+  }
+
   // We had a non-empty prelude and there are no dynamic holes
   return []
 }

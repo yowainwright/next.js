@@ -28,10 +28,10 @@ export default async function Page({
 
 async function CachedContent() {
   'use cache'
-  return <p id="cached-content">Cached content</p>
+  return <p id="cached-content">Cached content ({new Date().toISOString()})</p>
 }
 
 async function ConnectionContent() {
   await connection()
-  return <p>Dynamic content</p>
+  return <p>Dynamic content ({new Date().toISOString()})</p>
 }

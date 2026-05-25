@@ -21,7 +21,6 @@ import {
   ACTION_DEVTOOLS_SCALE,
   ACTION_ERROR_OVERLAY_CLOSE,
   ACTION_ERROR_OVERLAY_OPEN,
-  ACTION_CACHE_ONLY_TOGGLE,
 } from '../shared'
 import GearIcon from '../icons/gear-icon'
 import { LoadingIcon } from '../icons/loading-icon'
@@ -29,7 +28,9 @@ import { UserPreferencesBody } from '../components/errors/dev-tools-indicator/de
 import { useShortcuts } from '../hooks/use-shortcuts'
 import { useUpdateAllPanelPositions } from '../components/devtools-indicator/devtools-indicator'
 import { saveDevToolsConfig } from '../utils/save-devtools-config'
+import { InstantNavsPanel } from '../components/instant-navs/instant-navs-panel'
 import './panel-router.css'
+import { CacheDisabledBody } from '../components/errors/dev-tools-indicator/dev-tools-info/cache-disabled'
 
 const MenuPanel = () => {
   const { setPanel, setSelectedIndex } = usePanelRouterContext()
@@ -107,29 +108,26 @@ const MenuPanel = () => {
         },
         isAppRouter &&
           !!process.env.__NEXT_INSTANT_NAV_TOGGLE && {
-            title:
-              'When enabled, navigations show only the cached/prefetched state.',
-            label: 'Instant Navigation Mode',
-            value: state.cacheOnly ? 'On' : 'Off',
+            title: 'Test instant navigation behavior.',
+            label: 'Navigation Inspector',
+            value: <ChevronRight />,
             onClick: () => {
-              if (state.cacheOnly) {
-                // Turn off: delete cookie and reload to get dynamic data
-                document.cookie =
-                  'next-instant-navigation-testing=; path=/; max-age=0'
-                dispatch({ type: ACTION_CACHE_ONLY_TOGGLE })
-                window.location.reload()
-              } else {
-                // Turn on: set cookie to lock dynamic requests
-                document.cookie = 'next-instant-navigation-testing=1; path=/'
-                dispatch({ type: ACTION_CACHE_ONLY_TOGGLE })
-                setPanel(null)
-                setSelectedIndex(-1)
-              }
+              setPanel('instant-navs')
             },
             attributes: {
-              'data-cache-only': true,
+              'data-instant-nav': true,
             },
           },
+        state.cacheIndicator === 'bypass' && {
+          title:
+            'Caching is currently disabled (bypassed). Click to learn more.',
+          label: 'Cache',
+          value: 'Disabled',
+          onClick: () => setPanel('cache-disabled'),
+          attributes: {
+            'data-cache-disabled': true,
+          },
+        },
         isAppRouter && {
           label: 'Route Info',
           value: <ChevronRight />,
@@ -266,6 +264,42 @@ export const PanelRouter = () => {
             header={<DevToolsHeader title="Route Info" />}
           >
             <PageSegmentTree page={state.page} />
+          </DynamicPanel>
+        </PanelRoute>
+      )}
+
+      {isAppRouter && !!process.env.__NEXT_INSTANT_NAV_TOGGLE && (
+        <PanelRoute name="instant-navs">
+          <DynamicPanel
+            sharePanelSizeGlobally={false}
+            sharePanelPositionGlobally={false}
+            draggable
+            sizeConfig={{
+              kind: 'auto',
+              width: 460 / state.scale,
+            }}
+            header={<DevToolsHeader title="Navigation Inspector" />}
+          >
+            <InstantNavsPanel />
+          </DynamicPanel>
+        </PanelRoute>
+      )}
+
+      {state.cacheIndicator === 'bypass' && (
+        <PanelRoute name="cache-disabled">
+          <DynamicPanel
+            sharePanelSizeGlobally={false}
+            sizeConfig={{
+              kind: 'fixed',
+              height: 340 / state.scale,
+              width: 480 / state.scale,
+            }}
+            closeOnClickOutside
+            header={<DevToolsHeader title="Cache disabled" />}
+          >
+            <div className="panel-content">
+              <CacheDisabledBody />
+            </div>
           </DynamicPanel>
         </PanelRoute>
       )}

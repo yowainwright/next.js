@@ -2,7 +2,7 @@ use std::{collections::HashSet, env::current_dir, path::PathBuf};
 
 use anyhow::Result;
 use turbo_rcstr::{RcStr, rcstr};
-use turbo_tasks::{ResolvedVc, TransientInstance, TryJoinIterExt, ValueToString, Vc};
+use turbo_tasks::{ResolvedVc, TransientInstance, TryJoinIterExt, Vc, turbofmt};
 use turbo_tasks_fs::{DiskFileSystem, FileSystem};
 use turbopack::{
     ModuleAssetContext,
@@ -22,6 +22,7 @@ use turbopack_core::{
     output::{OutputAsset, OutputAssetsReference},
     reference::all_assets_from_entries,
     reference_type::ReferenceType,
+    resolve::options::ConditionValue,
     traced_asset::TracedAsset,
 };
 use turbopack_ecmascript::AnalyzeMode;
@@ -67,7 +68,7 @@ async fn node_file_trace_operation(
 ) -> Result<Vc<Vec<RcStr>>> {
     let workspace_fs: Vc<Box<dyn FileSystem>> = Vc::upcast(DiskFileSystem::new(
         rcstr!("workspace"),
-        project_root.clone(),
+        Vc::cell(project_root.clone()),
     ));
     let input_dir = workspace_fs.root().owned().await?;
     let input = input_dir.join(&format!("{input}"))?;
@@ -109,6 +110,7 @@ async fn node_file_trace_operation(
             enable_node_native_modules: true,
             enable_node_modules: Some(input_dir),
             custom_conditions: vec![rcstr!("node")],
+            module_sync: ConditionValue::Unknown,
             enable_node_externals: true,
             loose_errors: true,
             collect_affecting_sources: true,
@@ -155,17 +157,18 @@ async fn to_graph(asset: ResolvedVc<Box<dyn OutputAsset>>, max_depth: usize) -> 
         for _ in 0..depth {
             indent.push_str("  ");
         }
+        let path = asset.path();
         if visited.insert(asset) {
             if depth < max_depth {
                 for &asset in references.iter().rev() {
                     queue.push((depth + 1, asset));
                 }
             }
-            result.push(format!("{}{}", indent, asset.path().to_string().await?).into());
+            result.push(turbofmt!("{indent}{path}").await?);
         } else if references.is_empty() {
-            result.push(format!("{}{} *", indent, asset.path().to_string().await?).into());
+            result.push(turbofmt!("{indent}{path} *").await?);
         } else {
-            result.push(format!("{}{} *...", indent, asset.path().to_string().await?).into());
+            result.push(turbofmt!("{indent}{path} *...").await?);
         }
     }
     result.push("".into());

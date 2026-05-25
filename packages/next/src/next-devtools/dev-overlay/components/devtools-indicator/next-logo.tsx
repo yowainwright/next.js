@@ -7,6 +7,7 @@ import { css } from '../../utils/css'
 import { useDevOverlayContext } from '../../../dev-overlay.browser'
 import { useRenderErrorContext } from '../../dev-overlay'
 import { useDelayedRender } from '../../hooks/use-delayed-render'
+import { useDebouncedValue } from '../../hooks/use-debounced-value'
 import {
   ACTION_ERROR_OVERLAY_CLOSE,
   ACTION_ERROR_OVERLAY_OPEN,
@@ -16,6 +17,12 @@ import { BASE_LOGO_SIZE } from '../../utils/indicator-metrics'
 import { StatusIndicator, Status, getCurrentStatus } from './status-indicator'
 
 const SHORT_DURATION_MS = 150
+
+// Smooth out rapid status transitions driven by bursty HMR events (e.g.
+// Compiling→None→Compiling when consecutive compile episodes are <300ms apart,
+// or Compiling→Rendering→Compiling oscillation). The debounce bridges burst
+// gaps and active↔active flicker.
+const STATUS_DEBOUNCE_MS = 300
 
 export function NextLogo({
   onTriggerClick,
@@ -42,37 +49,40 @@ export function NextLogo({
   )
 
   // Cache indicator state management
-  const isCacheFilling = state.cacheIndicator === 'filling'
   const isCacheBypassing = state.cacheIndicator === 'bypass'
 
-  // Determine if we should show any transient status (excluding cache bypass)
-  const shouldShowTransientStatus =
-    state.buildingIndicator || state.renderingIndicator || isCacheFilling
-
-  // Delay showing for 400ms to catch fast operations,
-  // and keep visible for minimum time (longer for warnings)
-  const { rendered: showTransientStatusIndicator } = useDelayedRender(
-    shouldShowTransientStatus,
+  // Get the current status from the state. Debounce active↔active transitions
+  // (e.g. Compiling→Rendering) so bursts of HMR events don't flicker the
+  // badge. Transitions to None are committed immediately so fast single builds
+  // cancel the enter timer before the pill becomes visible.
+  const currentStatus = useDebouncedValue(
+    getCurrentStatus(
+      state.buildingIndicator,
+      state.renderingIndicator,
+      state.cacheIndicator
+    ),
+    STATUS_DEBOUNCE_MS,
     {
-      enterDelay: 400,
-      exitDelay: 500,
+      // Only None→active is immediate (no debounce on top of enterDelay).
+      // active→None is debounced so short inter-burst gaps don't prematurely
+      // collapse the pill. Fast single builds (completing in <enterDelay-debounce ms)
+      // still stay hidden because the debounced None commits before enterDelay fires.
+      leading: (prev: Status) => prev === Status.None,
     }
   )
 
-  // Instant mode shows immediately (no delay) since it's a persistent user-toggled state
-  const isCacheOnly = state.cacheOnly
-  const showStatusIndicator = showTransientStatusIndicator || isCacheOnly
+  // Determine if we should show any status (excluding cache bypass, which renders like error badge)
+  const shouldShowStatus = currentStatus !== Status.None
+
+  // Delay showing for 400ms to catch fast operations,
+  // and keep visible for minimum time (longer for warnings)
+  const { rendered: showStatusIndicator } = useDelayedRender(shouldShowStatus, {
+    enterDelay: 400,
+    exitDelay: 500,
+  })
 
   const ref = useRef<HTMLDivElement | null>(null)
   const measuredWidth = useMeasureWidth(ref)
-
-  // Get the current status from the state
-  const currentStatus = getCurrentStatus(
-    state.buildingIndicator,
-    state.renderingIndicator,
-    state.cacheIndicator,
-    state.cacheOnly
-  )
 
   const displayStatus = showStatusIndicator ? currentStatus : Status.None
 
@@ -186,17 +196,6 @@ export function NextLogo({
             &[data-cache-bypassing='true']:not([data-error='true']) {
               background: rgba(217, 119, 6, 0.95);
               --color-inner-border: rgba(245, 158, 11, 0.9);
-
-              [data-issues-open] {
-                color: white;
-              }
-            }
-
-            &[data-cache-only='true']:not([data-error='true']):not(
-                [data-cache-bypassing='true']
-              ) {
-              background: rgba(59, 130, 246, 0.95);
-              --color-inner-border: rgba(96, 165, 250, 0.9);
 
               [data-issues-open] {
                 color: white;
@@ -398,7 +397,6 @@ export function NextLogo({
         data-error-expanded={isExpanded}
         data-status={hasError || isCacheBypassing ? Status.None : currentStatus}
         data-cache-bypassing={isCacheBypassing}
-        data-cache-only={isCacheOnly}
         data-animate={newErrorDetected}
         style={{ width }}
       >
@@ -509,20 +507,7 @@ export function NextLogo({
                 !state.disableDevIndicator && (
                   <StatusIndicator
                     status={displayStatus}
-                    title={
-                      displayStatus === Status.Instant
-                        ? 'Unblock dynamic data'
-                        : undefined
-                    }
-                    onClick={
-                      displayStatus === Status.Instant
-                        ? () => {
-                            document.cookie =
-                              'next-instant-navigation-testing=; path=/; max-age=0'
-                            window.location.reload()
-                          }
-                        : onTriggerClick
-                    }
+                    onClick={onTriggerClick}
                   />
                 )}
             </>

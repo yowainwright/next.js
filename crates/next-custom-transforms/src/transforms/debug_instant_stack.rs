@@ -1,4 +1,3 @@
-use once_cell::sync::Lazy;
 use regex::Regex;
 use swc_core::{
     common::{Span, Spanned},
@@ -9,20 +8,48 @@ use swc_core::{
     quote,
 };
 
-/// Only apply to page/layout segment files.
-static PAGE_OR_LAYOUT_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[\\/](page|layout|default)\.(ts|js)x?$").unwrap());
-
-pub fn debug_instant_stack(filepath: String) -> impl Pass {
-    visit_mut_pass(DebugInstantStack {
-        filepath,
-        instant_export_span: None,
-    })
+#[derive(Debug)]
+pub struct DebugInstantStack {
+    page_or_layout: Regex,
 }
 
-struct DebugInstantStack {
+impl DebugInstantStack {
+    pub fn new<I, S>(page_extensions: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut result = String::from(r"[\\/](page|layout|default)\.");
+        let mut iter = page_extensions.into_iter();
+        if let Some(first) = iter.next() {
+            result.push('(');
+            result.push_str(&regex::escape(first.as_ref()));
+            for ext in iter {
+                result.push('|');
+                result.push_str(&regex::escape(ext.as_ref()));
+            }
+            result.push(')');
+        } else {
+            result.push_str("(ts|js)x?");
+        }
+        result.push('$');
+        Self {
+            page_or_layout: Regex::new(&result).unwrap(),
+        }
+    }
+    pub fn get_pass(&self, filepath: String) -> impl Pass + use<> {
+        visit_mut_pass(DebugInstantStackPass {
+            filepath,
+            instant_export_span: None,
+            page_or_layout: self.page_or_layout.clone(),
+        })
+    }
+}
+
+struct DebugInstantStackPass {
     filepath: String,
     instant_export_span: Option<Span>,
+    page_or_layout: Regex,
 }
 
 /// Given an export specifier, returns `Some((exported_name, local_name))` if
@@ -71,9 +98,9 @@ fn find_var_init_span(items: &[ModuleItem], local_name: &str) -> Option<Span> {
     None
 }
 
-impl VisitMut for DebugInstantStack {
+impl VisitMut for DebugInstantStackPass {
     fn visit_mut_module_items(&mut self, items: &mut Vec<ModuleItem>) {
-        if !PAGE_OR_LAYOUT_RE.is_match(&self.filepath) {
+        if !self.page_or_layout.is_match(&self.filepath) {
             return;
         }
 
